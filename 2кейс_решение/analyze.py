@@ -1,32 +1,88 @@
-
-import argparse,json,hashlib
+import argparse
+import json
 from pathlib import Path
-from collections import Counter,defaultdict
+
 import pandas as pd
 
-def main():
-    p=argparse.ArgumentParser();p.add_argument('--input',type=Path,default=Path(__file__).resolve().parent.parent/'2кейс/students.csv');p.add_argument('--output',type=Path,default=Path(__file__).resolve().parent);a=p.parse_args();out=a.output;out.mkdir(parents=True,exist_ok=True)
-    d=pd.read_csv(a.input).sort_values(['ProcessInstanceId','EventIndex']);d.Timestamp=pd.to_datetime(d.Timestamp)
-    assert not d.EventId.duplicated().any() and not d.duplicated(['ProcessInstanceId','EventIndex']).any()
-    assert not d[d.EventType=='task_completed'].TaskId.duplicated().any()
-    assert d.groupby('ActivityId').ActivityName.nunique().max()==1 and d.groupby('ActivityName').ActivityId.nunique().max()==1
-    routes=Counter();examples={};edges=Counter();cases=defaultdict(set);branch=Counter();presence=Counter();rework=Counter();amounts=[]
-    for pid,g in d.groupby('ProcessInstanceId'):
-        assert g.EventIndex.tolist()==list(range(1,len(g)+1)) and g.Timestamp.is_monotonic_increasing
-        assert g.EventType.iloc[0]=='process_started' and g.EventType.iloc[-1]=='process_completed'
-        assert (g.EventType=='process_started').sum()==(g.EventType=='process_completed').sum()==1
-        route=tuple(g.ActivityName);routes[route]+=1;examples.setdefault(route,pid);presence.update(set(route));rework[route.count('Доработка заявки')]+=1
-        for row1,row2 in zip(g.itertuples(),list(g.itertuples())[1:]):
-            edge=(row1.ActivityName,row2.ActivityName);edges[edge]+=1;cases[edge].add(pid);branch[(row1.ActivityName,str(row1.Result),row2.ActivityName)]+=1
-        amounts.append({'ProcessInstanceId':pid,'Amount':float(g.Amount.iloc[0]),'Extra':'Дополнительное согласование' in route,'Success':g.Result.iloc[-1]=='fulfilled'})
-    n=d.ProcessInstanceId.nunique()
-    variants=pd.DataFrame([{'Variant':f'V{i:02d}','Route':' > '.join(r),'NumberOfCases':c,'Share':c/n} for i,(r,c) in enumerate(routes.most_common(),1)])
-    assert variants.NumberOfCases.sum()==n and abs(variants.Share.sum()-1)<1e-12
-    variants.to_csv(out/'variants.csv',index=False,encoding='utf-8')
-    pd.DataFrame(sorted(edges),columns=['SourceActivity','TargetActivity']).to_csv(out/'student_transitions.csv',index=False)
-    pd.DataFrame([{'SourceActivity':s,'TargetActivity':t,'EventPairs':c,'NumberOfCases':len(cases[(s,t)])} for (s,t),c in sorted(edges.items())]).to_csv(out/'transition_frequencies.csv',index=False)
-    assert sum(edges.values())==len(d)-n
-    amounts=pd.DataFrame(amounts);successful=amounts[amounts.Success]
-    summary={'source_sha256':hashlib.sha256(a.input.read_bytes()).hexdigest(),'events':len(d),'processes':n,'activities':len(presence),'edges':len(edges),'activity_presence':dict(presence),'rework_counts':dict(sorted(rework.items())),'endings':d[d.EventType=='process_completed'].ActivityName.value_counts().to_dict(),'variants':[dict(Variant=f'V{i:02d}',Count=c,Example=examples[r]) for i,(r,c) in enumerate(routes.most_common(),1)],'branch_results':[dict(Source=s,Result=r,Target=t,Count=c) for (s,r,t),c in sorted(branch.items())],'extra_amount_min':successful[successful.Extra].Amount.min(),'noextra_amount_max':successful[~successful.Extra].Amount.max(),'extra_count':int(successful.Extra.sum()),'threshold150000_errors':int(((successful.Amount>150000)!=successful.Extra).sum())}
-    (out/'analysis_summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding='utf-8');print(json.dumps(summary,ensure_ascii=False,indent=2))
-if __name__=='__main__':main()
+HERE = Path(__file__).resolve().parent
+PID = "ProcessInstanceId"
+
+
+def load_events(path):
+    events = pd.read_csv(path, encoding="utf-8-sig", dtype={"EventIndex": int})
+    events = events.sort_values([PID, "EventIndex"]).reset_index(drop=True)
+    events["Timestamp"] = pd.to_datetime(events["Timestamp"])
+    by_case = events.groupby(PID)
+    assert events.EventId.is_unique
+    assert (events.EventIndex == by_case.cumcount() + 1).all()
+    assert by_case.Timestamp.diff().dropna().ge(pd.Timedelta(0)).all()
+    assert events.TemplateVersion.nunique() == 1
+    assert by_case.Amount.nunique().eq(1).all()
+    assert events.EventType.eq("process_started").equals(by_case.cumcount().eq(0))
+    assert events.EventType.eq("process_completed").equals(by_case.cumcount(ascending=False).eq(0))
+    closed = events.loc[events.EventType == "task_completed", "TaskId"]
+    assert closed.notna().all() and closed.is_unique
+    names = events[["ActivityId", "ActivityName"]].drop_duplicates()
+    assert names.ActivityId.is_unique and names.ActivityName.is_unique
+    return events
+
+
+def make_routes(events):
+    by_case = events.groupby(PID)
+    cases = by_case.agg(Route=("ActivityName", " > ".join), Outcome=("Result", "last"),
+                        Amount=("Amount", "first"))
+    cases["Rework"] = events.Result.eq("return").groupby(events[PID]).sum()
+    cases["Extra"] = events.ActivityName.eq("Дополнительное согласование").groupby(events[PID]).any()
+    counts = cases.groupby("Route").size().reset_index(name="NumberOfCases")
+    counts = counts.sort_values(["NumberOfCases", "Route"], ascending=[False, True], ignore_index=True)
+    counts.insert(0, "Variant", [f"V{i + 1:02d}" for i in counts.index])
+    counts["Share"] = counts.NumberOfCases / len(cases)
+    assert counts.NumberOfCases.sum() == len(cases)
+    assert abs(counts.Share.sum() - 1) < 1e-10
+    return cases, counts
+
+
+def count_edges(events):
+    pairs = events[[PID, "ActivityName"]].rename(columns={"ActivityName": "SourceActivity"})
+    pairs["TargetActivity"] = events.groupby(PID).ActivityName.shift(-1)
+    pairs = pairs.dropna(subset=["TargetActivity"])
+    result = pairs.groupby(["SourceActivity", "TargetActivity"]).agg(
+        EventPairs=(PID, "size"), NumberOfCases=(PID, "nunique")).reset_index()
+    assert result.EventPairs.sum() == len(events) - events[PID].nunique()
+    return result
+
+
+def main(source, output):
+    events = load_events(source)
+    cases, variants = make_routes(events)
+    edges = count_edges(events)
+    successful = cases[cases.Outcome == "fulfilled"]
+    summary = {
+        "events": len(events),
+        "cases": len(cases),
+        "activities": events.ActivityName.nunique(),
+        "outcomes": cases.Outcome.value_counts().to_dict(),
+        "rework": cases.Rework.value_counts().to_dict(),
+        "additional_approval": int(successful.Extra.sum()),
+        "largest_without_approval": float(successful.loc[~successful.Extra, "Amount"].max()),
+        "smallest_with_approval": float(successful.loc[successful.Extra, "Amount"].min()),
+        "exceptions_to_150000": int((successful.Extra != successful.Amount.gt(150000)).sum()),
+        "pairs": int(edges.EventPairs.sum()),
+        "transitions": len(edges),
+        "routes": len(variants)
+    }
+    output.mkdir(parents=True, exist_ok=True)
+    edges.to_csv(output / "transition_frequencies.csv", index=False)
+    edges[["SourceActivity", "TargetActivity"]].to_csv(output / "student_transitions.csv", index=False)
+    variants.to_csv(output / "variants.csv", index=False)
+    report = json.dumps(summary, indent=2, ensure_ascii=False)
+    (output / "analysis_summary.json").write_text(report, encoding="utf-8")
+    print(report)
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser()
+    cli.add_argument("--input", type=Path, default=HERE.parents[1] / "2кейс" / "students.csv")
+    cli.add_argument("--output", type=Path, default=HERE)
+    args = cli.parse_args()
+    main(args.input, args.output)

@@ -63,6 +63,8 @@
 
 ## Воспроизведение и использование AI
 
+С помощью ИИ подготовил скрипт на Python, который подсчитывает, как часто встречаются маршруты заявок и переходы между этапами.
+
 ```bash
 python -m pip install -r requirements.txt
 python analyze.py --input "../2кейс/students.csv" --output .

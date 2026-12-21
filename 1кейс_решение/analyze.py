@@ -1,101 +1,207 @@
-
-import argparse, json, hashlib
-from pathlib import Path
-from collections import Counter
+import csv
+import argparse
 import pandas as pd
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
+from statistics import median
 
-CUTOFF=pd.Timestamp('2026-07-01T00:00:00+03:00')
-ROLES={'Проверка заявки':'specialist','Согласование руководителем':'manager','Доработка заявки':'requester','Согласование бюджета':'finance','Проверка договора':'legal','Исполнение заявки':'procurement','Внеплановая проверка':'auditor'}
-def work_hours(a,b):
-    total=0.; day=a.normalize()
-    while day<b:
-        if day.weekday()<5:
-            lo=max(a,day+pd.Timedelta(hours=9)); hi=min(b,day+pd.Timedelta(hours=18))
-            total+=max(0,(hi-lo).total_seconds()/3600)
-        day+=pd.Timedelta(days=1)
-    return total
+HERE = Path(__file__).resolve().parent
+LIMIT = datetime.fromisoformat("2026-07-01T00:00:00+03:00")
+CHECK = "Проверка заявки"
+MANAGER = "Согласование руководителем"
+BUDGET = "Согласование бюджета"
+LEGAL = "Проверка договора"
+BUY = "Исполнение заявки"
+FIX = "Доработка заявки"
+AUDIT = "Внеплановая проверка"
+ROLES = {CHECK: "specialist", MANAGER: "manager", BUDGET: "finance",
+         LEGAL: "legal", BUY: "procurement", FIX: "requester", AUDIT: "auditor"}
 
-def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--input',type=Path,default=Path(__file__).resolve().parent.parent/'1кейс/students.csv');parser.add_argument('--output',type=Path,default=Path(__file__).resolve().parent)
-    args=parser.parse_args();out=args.output;out.mkdir(parents=True,exist_ok=True)
-    d=pd.read_csv(args.input);d.Timestamp=pd.to_datetime(d.Timestamp);d=d.sort_values(['ProcessInstanceId','EventIndex'])
-    assert not d.EventId.duplicated().any() and not d.duplicated(['ProcessInstanceId','EventIndex']).any()
-    raw_events=len(d);future=d[d.Timestamp>CUTOFF].copy()
-    future.to_csv(out/'events_after_cutoff.csv',index=False)
-    d=d[d.Timestamp<=CUTOFF].copy()
-    route_rows=[]
-    for pid,g in d.groupby('ProcessInstanceId'):
-        observed=g[g.EventType.isin(['automatic_completed','task_completed','process_completed'])]
-        route_rows.append({'RequestType':g.RequestType.iloc[0],'Completed':bool((g.EventType=='process_completed').any()),'Route':' > '.join(observed.ActivityName)})
-    routes=pd.DataFrame(route_rows).value_counts(['RequestType','Completed','Route']).reset_index(name='NumberOfCases')
-    routes['ShareWithinType']=routes.NumberOfCases/routes.RequestType.map(pd.DataFrame(route_rows).RequestType.value_counts())
-    routes.to_csv(out/'route_statistics.csv',index=False)
-    for pid,g in d.groupby('ProcessInstanceId'):
-        assert g.EventIndex.tolist()==list(range(1,len(g)+1)) and g.Timestamp.is_monotonic_increasing
-        assert all(g[x].nunique()==1 for x in ['RequestType','Amount','TemplateVersion'])
-        assert (g.EventType=='process_started').sum()==1
-    c=d[d.EventType=='task_created'];e=d[d.EventType=='task_completed']
-    assert c.TaskId.notna().all() and not c.TaskId.duplicated().any() and not e.TaskId.duplicated().any()
-    assert set(e.TaskId)<=set(c.TaskId)
-    t=c.merge(e[['TaskId','Timestamp','Role','UserId','Result','ActivityId','ProcessInstanceId']],on='TaskId',how='left',suffixes=('','_end'),validate='one_to_one')
-    closed=t.Timestamp_end.notna()
-    assert (t.loc[closed,'ActivityId']==t.loc[closed,'ActivityId_end']).all()
-    assert (t.loc[closed,'ProcessInstanceId']==t.loc[closed,'ProcessInstanceId_end']).all()
-    t['Open']=~closed;t.Timestamp_end=t.Timestamp_end.fillna(CUTOFF)
-    t['CalendarHours']=(t.Timestamp_end-t.Timestamp).dt.total_seconds()/3600
-    assert (t.CalendarHours>=0).all()
-    t['WorkHours']=[work_hours(a,b) for a,b in zip(t.Timestamp,t.Timestamp_end)]
-    stats=[];limits={}
-    for key,g in t[~t.Open].groupby(['RequestType','ActivityName']):
-        q1,med,q3=g.WorkHours.quantile([.25,.5,.75]);hi=max(q3+3*(q3-q1),5*med)
-        limits[key]=(med,hi,len(g))
-        stats.append(dict(RequestType=key[0],ActivityName=key[1],CompletedTasks=len(g),MedianWorkHours=med,MedianCalendarHours=g.CalendarHours.median(),Q1=q1,Q3=q3,UpperWorkHours=hi,LowerWorkHours=med/20))
-    pd.DataFrame(stats).to_csv(out/'duration_statistics.csv',index=False)
-    rows=[]
-    def add(pid,kind,explanation):rows.append(dict(ProcessInstanceId=pid,AnomalyType=kind,Explanation=explanation))
-    for pid,g in d.groupby('ProcessInstanceId'):
-        typ=g.RequestType.iloc[0];tasks=t[t.ProcessInstanceId==pid];events=g[g.EventType=='task_completed'];acts=events.ActivityName.tolist()
-        end=g[g.EventType=='process_completed'];success=len(end)>0 and end.Result.iloc[-1]=='fulfilled'
-        if success:
-            required=['Проверка заявки','Согласование руководителем','Согласование бюджета']+(['Проверка договора'] if typ=='contract' else [])+['Исполнение заявки']
-            for act in required:
-                if act not in acts:add(pid,'Пропущен обязательный этап',f'Заявка {typ} завершена fulfilled, но нет задания «{act}»: ни создания, ни закрытия.' if not (tasks.ActivityName==act).any() else f'Заявка {typ} завершена fulfilled без закрытия этапа «{act}».')
-            execution=tasks[tasks.ActivityName=='Исполнение заявки']
-            if len(execution):
-                x=execution.iloc[0]
-                for act in required[:-1]:
-                    prior=tasks[(tasks.ActivityName==act)&~tasks.Open]
-                    if len(prior) and not (prior.Timestamp_end<=x.Timestamp).any():
-                        r=prior.iloc[-1]
-                        add(pid,'Нарушен порядок этапов',f'«Исполнение заявки» создано {x.Timestamp.isoformat()} (EventIndex={x.EventIndex}) до закрытия «{act}» {r.Timestamp_end.isoformat()}; обязательная проверка должна предшествовать исполнению.')
-        for r in events.itertuples():
-            if r.Role!=ROLES.get(r.ActivityName,r.Role):
-                starter=g[g.EventType=='process_started'].UserId.iloc[0]
-                add(pid,'Несоответствие роли',f'«{r.ActivityName}», EventIndex={r.EventIndex}: роль {r.Role}, ожидается {ROLES[r.ActivityName]}; исполнитель '+('совпадает с инициатором заявки.' if r.UserId==starter else 'не совпадает с инициатором заявки.'))
-        returns=int((events.Result=='return').sum())
-        if returns>=3:add(pid,'Многократные возвраты',f'Руководитель вернул заявку {returns} раз; зафиксировано {acts.count("Доработка заявки")} доработок и {acts.count("Проверка заявки")} проверок. В основной массе историй 0–1 возврат. Цикл допустим, но частота требует проверки причин.')
-        for a,b in zip(events.itertuples(),list(events.itertuples())[1:]):
-            if a.ActivityName==b.ActivityName:
-                add(pid,'Повтор без возврата',f'Два последовательных закрытия «{a.ActivityName}», EventIndex={a.EventIndex} и {b.EventIndex}, с разными TaskId ({a.TaskId}; {b.TaskId}). Между ними нет возврата и доработки; это не дубликат EventId.')
-        audit=events[events.ActivityName=='Внеплановая проверка']
-        if len(audit):add(pid,'Внеплановые проверки — уточнить',f'Выполнено внеплановых проверок: {len(audit)}; EventIndex: '+', '.join(map(str,audit.EventIndex))+'. Роль auditor допустима. Проверки прерывают обычный маршрут до и после бюджета; требуется основание их назначения. Нарушение по журналу не доказано.')
-        fast=[]
-        for r in tasks.itertuples():
-            med,hi,n=limits[(typ,r.ActivityName)]
-            if n<20:continue
-            if r.WorkHours>hi:
-                kind='Длительное незавершённое задание' if r.Open else 'Длительное задание'
-                add(pid,kind,f'«{r.ActivityName}», TaskId={r.TaskId}, тип {typ}: '+('на дату среза прошло не менее ' if r.Open else 'длительность ')+f'{r.WorkHours:.3f} рабочего и {r.CalendarHours:.3f} календарного часа. Медиана {med:.3f} рабочего часа, порог {hi:.3f} (n={n}).')
-            if not r.Open and r.WorkHours<med/20 and r.CalendarHours<med/20:
-                fast.append(f'«{r.ActivityName}» {r.CalendarHours*3600:.0f} с при медиане {med*3600:.0f} с')
-        if fast:add(pid,'Подозрительно быстрое выполнение','; '.join(fast)+'. Длительность меньше 1/20 медианы своего этапа и типа заявки и по рабочему, и по календарному времени. Проверить автоматизацию или формальное закрытие.')
-    result=pd.DataFrame(rows).drop_duplicates().sort_values(['AnomalyType','ProcessInstanceId','Explanation'])
-    assert set(result.ProcessInstanceId)<=set(d.ProcessInstanceId)
-    result.to_csv(out/'anomalies.csv',index=False,encoding='utf-8')
-    counts=result.groupby('AnomalyType').agg(Rows=('ProcessInstanceId','size'),Processes=('ProcessInstanceId','nunique')).reset_index()
-    base=d.groupby('ProcessInstanceId').first()
-    rets=d[d.Result=='return'].groupby('ProcessInstanceId').size().reindex(base.index,fill_value=0)
-    summary={'source_sha256':hashlib.sha256(args.input.read_bytes()).hexdigest(),'raw_events':raw_events,'excluded_events':len(future),'excluded_processes':future.ProcessInstanceId.nunique(),'events':len(d),'processes':len(base),'completed':int((d.EventType=='process_completed').sum()),'anomaly_rows':len(result),'candidate_processes':result.ProcessInstanceId.nunique(),'types':base.RequestType.value_counts().to_dict(),'returns':rets.value_counts().sort_index().to_dict(),'counts':counts.to_dict('records'),'examples':result.groupby('AnomalyType').first().reset_index().to_dict('records'),'open':t[t.Open][['ProcessInstanceId','ActivityName','WorkHours','CalendarHours']].to_dict('records')}
-    (out/'analysis_summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding='utf-8')
-    print(json.dumps(summary,ensure_ascii=False,indent=2))
-if __name__=='__main__':main()
+
+def working_seconds(start, end):
+    day = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    seconds = 0
+    while day < end:
+        if day.weekday() < 5:
+            left = max(start, day + timedelta(hours=9))
+            right = min(end, day + timedelta(hours=18))
+            seconds += max(0, (right - left).total_seconds())
+        day += timedelta(days=1)
+    return int(seconds)
+
+
+def read_log(path):
+    histories = defaultdict(list)
+    excluded = []
+    identifiers = set()
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        for event in csv.DictReader(stream):
+            if event["EventId"] in identifiers:
+                raise ValueError("Повтор EventId")
+            identifiers.add(event["EventId"])
+            event["time"] = datetime.fromisoformat(event["Timestamp"])
+            if event["time"] > LIMIT:
+                excluded.append({k: v for k, v in event.items() if k != "time"})
+            else:
+                histories[event["ProcessInstanceId"]].append(event)
+    for events in histories.values():
+        events.sort(key=lambda row: int(row["EventIndex"]))
+        assert events[0]["EventType"] == "process_started"
+        for index, row in enumerate(events, 1):
+            assert int(row["EventIndex"]) == index
+            for field in ("RequestType", "Amount", "TemplateVersion"):
+                assert row[field] == events[0][field]
+            if index > 1:
+                assert events[index - 2]["time"] <= row["time"]
+    return histories, excluded
+
+
+def collect_tasks(histories):
+    samples = defaultdict(list)
+    tasks = defaultdict(list)
+    seen = set()
+    for pid, events in histories.items():
+        pending = {}
+        for event in events:
+            key = event["TaskId"]
+            if event["EventType"] == "task_created":
+                assert key and key not in seen
+                seen.add(key)
+                pending[key] = event
+            elif event["EventType"] == "task_completed":
+                start = pending.pop(key)
+                assert event["ActivityId"] == start["ActivityId"]
+                work = working_seconds(start["time"], event["time"])
+                group = (start["RequestType"], start["ActivityName"])
+                samples[group].append(work)
+                tasks[pid].append((start, event, work))
+        for start in pending.values():
+            tasks[pid].append((start, None, working_seconds(start["time"], LIMIT)))
+    return tasks, samples
+
+
+def check_route(events):
+    finished = [event for event in events if event["EventType"] == "task_completed"]
+    names = [event["ActivityName"] for event in finished]
+    kind = events[0]["RequestType"]
+    if events[-1]["Result"] == "fulfilled":
+        sequence = [CHECK, MANAGER, BUDGET]
+        if kind == "contract":
+            sequence.append(LEGAL)
+        sequence.append(BUY)
+        for step in sequence:
+            if step not in names:
+                yield "Пропуск этапа", f"{kind}: заявка исполнена без закрытия «{step}». Последовательность: {' → '.join(names)}."
+        if BUY in names:
+            order = next(row for row in events if row["ActivityName"] == BUY and row["EventType"] == "task_created")
+            for step in sequence[:-1]:
+                if step in names:
+                    last = next(row for row in reversed(finished) if row["ActivityName"] == step)
+                    if int(order["EventIndex"]) < int(last["EventIndex"]):
+                        yield "Раннее исполнение", (f"{kind}: задание закупщику создано на шаге {order['EventIndex']} "
+                            f"({order['Timestamp']}), а «{step}» закрыто только на шаге "
+                            f"{last['EventIndex']} ({last['Timestamp']}).")
+    for row in finished:
+        stage = row["ActivityName"]
+        index = row["EventIndex"]
+        if row["Role"] != ROLES[stage]:
+            yield "Другая роль", (f"Шаг {index}, «{stage}»: решение {row['Result']} принял "
+                                  f"{row['Role']}. Для этого этапа предусмотрена роль {ROLES[stage]}.")
+        if stage == MANAGER and row["UserId"] == events[0]["UserId"] and row["Result"] == "accept":
+            yield "Самосогласование", (f"У запуска и одобрения на шаге {index} один UserId "
+                                      f"({row['UserId']}). Проверить полномочия инициатора.")
+    for first, second in zip(finished, finished[1:]):
+        if first["ActivityName"] == second["ActivityName"]:
+            yield "Повтор этапа", (f"«{first['ActivityName']}» закрыто дважды подряд на шагах "
+                f"{first['EventIndex']} и {second['EventIndex']}. TaskId различаются, между закрытиями нет доработки.")
+    returns = [row["EventIndex"] for row in finished if row["Result"] == "return"]
+    if len(returns) >= 3:
+        yield "Серия доработок", (f"Возвратов: {len(returns)} (шаги {', '.join(returns)}), "
+            f"повторных проверок: {names.count(CHECK) - 1}. Обычно возвратов не больше одного. Уточнить причины.")
+    checks = [row["EventIndex"] for row in finished if row["ActivityName"] == AUDIT]
+    if checks:
+        yield "Дополнительный контроль", (f"Действия auditor на шагах {', '.join(checks)}. "
+            f"Между ними — согласование бюджета. Уточнить основание обеих проверок.")
+
+
+def check_time(tasks, samples, factor=5):
+    for start, end, work in tasks:
+        kind, step = start["RequestType"], start["ActivityName"]
+        group = samples[kind, step]
+        if len(group) < 20:
+            continue
+        typical = median(group)
+        calendar = int(((end["time"] if end else LIMIT) - start["time"]).total_seconds())
+        label = f"{kind}, «{step}», создание на шаге {start['EventIndex']}"
+        if work > factor * typical:
+            status = "Долгое ожидание на срезе" if end is None else "Долгое выполнение"
+            bound = "к срезу уже" if end is None else "прошло"
+            yield status, (f"{label}: {bound} {work / 3600:.3f} рабочего часа "
+                f"({calendar / 3600:.3f} календарного). Медиана {typical / 3600:.3f} ч, превышение в {work / typical:.1f} раза.")
+        elif end and max(calendar, work) * factor < typical:
+            yield "Быстрое закрытие", (f"{label}: закрытие на шаге {end['EventIndex']} через "
+                f"{calendar} с, из них {work} рабочих. Медиана группы {typical:g} рабочих секунд.")
+
+
+def export_statistics(folder, histories, tasks, excluded):
+    routes = []
+    times = []
+    for pid, events in histories.items():
+        path = " > ".join(e["ActivityName"] for e in events if e["EventType"].endswith("_completed"))
+        routes.append((events[0]["RequestType"], events[-1]["EventType"] == "process_completed", path))
+        for start, end, work in tasks[pid]:
+            if end:
+                hours = (end["time"] - start["time"]).total_seconds() / 3600
+                times.append((start["RequestType"], start["ActivityName"], work / 3600, hours))
+
+    routes = pd.DataFrame(routes, columns=["RequestType", "Completed", "Route"])
+    counts = routes.value_counts().reset_index(name="NumberOfCases")
+    counts["ShareWithinType"] = counts.NumberOfCases / counts.groupby("RequestType").NumberOfCases.transform("sum")
+    counts.to_csv(folder / "route_statistics.csv", index=False)
+
+    times = pd.DataFrame(times, columns=["RequestType", "ActivityName", "Work", "Calendar"])
+    stats = times.groupby(["RequestType", "ActivityName"]).agg(
+        CompletedTasks=("Work", "size"), MedianWorkHours=("Work", "median"), MedianCalendarHours=("Calendar", "median"))
+    base = stats.MedianWorkHours.where(stats.CompletedTasks >= 20)
+    stats["LowerWorkHours"] = base / 5
+    stats["UpperWorkHours"] = base * 5
+    stats.to_csv(folder / "duration_statistics.csv")
+    pd.DataFrame(excluded).to_csv(folder / "events_after_cutoff.csv", index=False)
+
+
+def main(path, folder):
+    histories, excluded = read_log(path)
+    tasks, samples = collect_tasks(histories)
+    findings = []
+    results = Counter()
+    returns = Counter()
+    roles = Counter()
+    for pid, events in histories.items():
+        results[events[-1]["Result"] if events[-1]["EventType"] == "process_completed" else "open"] += 1
+        returns[sum(row["Result"] == "return" for row in events)] += 1
+        roles.update((row["ActivityName"], row["Role"]) for row in events if row["EventType"] == "task_completed")
+        for rule in (check_route(events), check_time(tasks[pid], samples)):
+            findings.extend((pid, category, detail) for category, detail in rule)
+    assert len(findings) == len(set(findings))
+    folder.mkdir(exist_ok=True, parents=True)
+    table = pd.DataFrame(sorted(findings), columns=["ProcessInstanceId", "AnomalyType", "Explanation"])
+    table.to_csv(folder / "anomalies.csv", index=False)
+    export_statistics(folder, histories, tasks, excluded)
+    print(results, returns, roles, sep="\n")
+    print("После среза:", len(excluded), "Строк и заявок:", len(table), table.ProcessInstanceId.nunique())
+    print(table.groupby("AnomalyType").ProcessInstanceId.agg(["size", "nunique"]))
+    for factor in (4, 5, 10):
+        ids = {(pid, issue, detail) for pid in histories for issue, detail in check_time(tasks[pid], samples, factor)}
+        print(factor, Counter(issue for _, issue, _ in ids))
+        if factor == 4:
+            first = ids
+        print("Различий с коэффициентом 4:", len(first ^ ids))
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser()
+    cli.add_argument("--input", type=Path, default=HERE.parents[1] / "1кейс" / "students.csv")
+    cli.add_argument("--output", type=Path, default=HERE)
+    args = cli.parse_args()
+    main(args.input, args.output)
